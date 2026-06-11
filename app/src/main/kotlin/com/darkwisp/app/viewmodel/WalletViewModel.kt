@@ -9,6 +9,10 @@ import com.darkwisp.app.nostr.LocalSigner
 import com.darkwisp.app.nostr.Nip57
 import com.darkwisp.app.nostr.Nip78
 import com.darkwisp.app.nostr.NipA3
+import com.darkwisp.app.nostr.Noffer
+import com.darkwisp.app.nostr.NofferData
+import com.darkwisp.app.nostr.NofferException
+import com.darkwisp.app.nostr.NofferPricing
 import com.darkwisp.app.nostr.NostrEvent
 import com.darkwisp.app.nostr.NostrSigner
 import com.darkwisp.app.nostr.RemoteSigner
@@ -21,6 +25,7 @@ import com.darkwisp.app.repo.SigningMode
 import com.darkwisp.app.repo.EventRepository
 import com.darkwisp.app.repo.KeyRepository
 import com.darkwisp.app.repo.BalanceUnit
+import com.darkwisp.app.repo.NofferClient
 import com.darkwisp.app.repo.NwcRepository
 import com.darkwisp.app.repo.SparkRepository
 import com.darkwisp.app.repo.WalletMode
@@ -98,6 +103,7 @@ sealed class WalletPage {
     object ModeSelection : WalletPage()
     object NwcSetup : WalletPage()
     object SparkSetup : WalletPage()
+    object SparkRestoreSeed : WalletPage()
     data class SparkBackup(val mnemonic: String) : WalletPage()
     object SendInput : WalletPage()
     object ScanQR : WalletPage()
@@ -222,6 +228,16 @@ class WalletViewModel(
     private val _lightningAddressError = MutableStateFlow<String?>(null)
     val lightningAddressError: StateFlow<String?> = _lightningAddressError
 
+    // NWC node info (alias + supported methods) — fetched once post-connect.
+    val nwcNodeAlias: StateFlow<String?> = nwcRepo.nodeAlias
+    val nwcSupportedMethods: StateFlow<List<String>> = nwcRepo.supportedMethods
+
+    // Spark identity pubkey — populated from the SDK's GetInfoResponse.
+    val sparkIdentityPubkey: StateFlow<String?> = sparkRepo.identityPubkey
+
+    // NWC connection metadata for the Wallet Info expandable in settings.
+    val nwcConnectionInfo: StateFlow<NwcRepository.ConnectionInfo?> = nwcRepo.connectionInfo
+
     // Delete wallet confirmation
     private val _deleteConfirmText = MutableStateFlow("")
     val deleteConfirmText: StateFlow<String> = _deleteConfirmText
@@ -266,6 +282,53 @@ class WalletViewModel(
     // True when relay backup check completed and no relays have the backup
     private val _backupMissing = MutableStateFlow(false)
     val backupMissing: StateFlow<Boolean> = _backupMissing
+
+    /** True for the nsec-derived default wallet — drives copy/visibility tweaks. */
+    private val _isDefaultWallet = MutableStateFlow(computeIsDefaultWallet())
+    val isDefaultWallet: StateFlow<Boolean> = _isDefaultWallet
+
+    /**
+     * Resolve the active keypair and ask [sparkRepo] whether the stored
+     * mnemonic matches the deterministic nsec derivation. False for
+     * watch-only / signed-out accounts.
+     */
+    private fun computeIsDefaultWallet(): Boolean {
+        val privkey = keyRepo.getKeypair()?.privkey ?: return false
+        return sparkRepo.isDefaultWallet(privkey)
+    }
+
+    /**
+     * Wipe per-wallet display state so swapping wallets (Spark mnemonic
+     * restored from backup, default-wallet generation, paste a new
+     * mnemonic, disconnect, delete) doesn't carry the previous wallet's
+     * transactions / pagination / lightning address into the new
+     * wallet's UI. Mirrors iOS `WalletStore.clearDisplayState`.
+     *
+     * The repo-side `_balance` flow is cleared inside `clearMnemonic` /
+     * by the new wallet's first balance fetch — only ViewModel-side
+     * display state needs explicit clearing here.
+     */
+    private fun clearWalletDisplayState() {
+        _transactions.value = emptyList()
+        _transactionsError.value = null
+        _hasMoreTransactions.value = true
+        _lightningAddress.value = null
+        _lightningAddressError.value = null
+        _lightningAddressLoading.value = false
+        // Reset the seed-backup ack flag — sparkRepo.saveMnemonic clears
+        // the underlying prefs key, but the ViewModel-side StateFlow
+        // would otherwise stay at the prior wallet's acknowledged value
+        // until the next refreshState() call.
+        _seedBackupAcked.value = false
+    }
+
+    /**
+     * Set after [deleteWallet] so a subsequent [navigateHome] doesn't
+     * immediately re-derive the default wallet — the user explicitly
+     * disconnected to pick a different one. Persisted in
+     * [WalletModeRepository] so the choice survives app restarts.
+     */
+    private var skipAutoCreate: Boolean = walletModeRepo.isAutoCreateSkipped()
 
     private val _registeredAddress = MutableStateFlow<String?>(null)
 
@@ -451,8 +514,13 @@ class WalletViewModel(
     fun navigateTo(page: WalletPage) {
         pageStack.add(page)
         _currentPage.value = page
-        // Auto-check relay backup statuses when entering Settings
-        if (page is WalletPage.Settings && _walletMode.value == WalletMode.SPARK && keyRepo.isLoggedIn()) {
+        // Auto-check relay backup statuses when entering Settings.
+        // Default wallets re-derive from the nsec so they don't use relay backup.
+        if (page is WalletPage.Settings
+            && _walletMode.value == WalletMode.SPARK
+            && keyRepo.isLoggedIn()
+            && !computeIsDefaultWallet()
+        ) {
             checkRelayBackupStatuses()
         }
     }
@@ -480,6 +548,40 @@ class WalletViewModel(
         _addressAvailable.value = null
     }
 
+    /**
+     * Public action for the SparkSetup screen's "Use my default wallet" CTA.
+     * Re-derives the nsec-tied wallet after the user previously disconnected.
+     */
+    fun useDefaultWallet() {
+        if (!keyRepo.hasKeypair()) return
+        // Replace any existing wallet (the user explicitly chose to switch)
+        if (sparkRepo.hasMnemonic()) {
+            sparkRepo.disconnect()
+            sparkRepo.clearMnemonic()
+        }
+        clearWalletDisplayState()
+        startDefaultWallet()
+    }
+
+    private fun startDefaultWallet() {
+        val keypair = keyRepo.getKeypair() ?: return
+        sparkRepo.generateDefaultFromPrivkey(keypair.privkey)
+        _isDefaultWallet.value = true
+        // Don't auto-ack the seed backup here — iOS leaves it false so
+        // the "default wallet is secured by your key" welcome banner can
+        // render, and Android should match. The user dismisses it by
+        // tapping through to the seed view.
+        _seedBackupAcked.value = false
+        skipAutoCreate = false
+        walletModeRepo.setAutoCreateSkipped(false)
+        // Show SparkSetup's Connecting state instead of a brief ModeSelection flicker.
+        if (_currentPage.value !is WalletPage.SparkSetup) {
+            pageStack.add(WalletPage.SparkSetup)
+            _currentPage.value = WalletPage.SparkSetup
+        }
+        connectSparkWallet()
+    }
+
     val isOnHome: Boolean get() = pageStack.size <= 1
 
     // --- Wallet Mode Selection ---
@@ -490,10 +592,6 @@ class WalletViewModel(
 
     fun selectSparkMode() {
         navigateTo(WalletPage.SparkSetup)
-        // Auto-check relays for existing backup if logged in
-        if (keyRepo.isLoggedIn()) {
-            autoCheckRelayBackup()
-        }
     }
 
     private fun autoCheckRelayBackup() {
@@ -651,6 +749,8 @@ class WalletViewModel(
 
         walletModeRepo.setMode(WalletMode.NWC)
         _walletMode.value = WalletMode.NWC
+        skipAutoCreate = false
+        walletModeRepo.setAutoCreateSkipped(false)
 
         _statusLines.value = emptyList()
         if (!silent) _walletState.value = WalletState.Connecting
@@ -670,8 +770,12 @@ class WalletViewModel(
     // --- Spark Connection ---
 
     fun generateSparkWallet() {
+        clearWalletDisplayState()
         val mnemonic = sparkRepo.newMnemonic()
         sparkRepo.saveMnemonic(mnemonic)
+        _isDefaultWallet.value = false
+        skipAutoCreate = false
+        walletModeRepo.setAutoCreateSkipped(false)
         connectSparkWallet()
     }
 
@@ -689,7 +793,15 @@ class WalletViewModel(
             return
         }
         Log.d("WalletBackup", "restoreSparkWallet: saving and connecting")
+        clearWalletDisplayState()
         sparkRepo.saveMnemonic(trimmed)
+        // Compute isDefaultWallet from the restored mnemonic rather than
+        // hard-coding false — a user restoring their nsec-derived default
+        // via NIP-78 should still light up the "default wallet" surface
+        // (and skip the non-default backup nag).
+        _isDefaultWallet.value = computeIsDefaultWallet()
+        skipAutoCreate = false
+        walletModeRepo.setAutoCreateSkipped(false)
         connectSparkWallet()
     }
 
@@ -712,7 +824,7 @@ class WalletViewModel(
         viewModelScope.launch {
             sparkRepo.isConnected.first { it }
             fetchLightningAddress()
-            if (keyRepo.isLoggedIn()) {
+            if (keyRepo.isLoggedIn() && !computeIsDefaultWallet()) {
                 checkRelayBackupStatuses()
             }
         }
@@ -766,6 +878,13 @@ class WalletViewModel(
                             _walletState.value = WalletState.Error(e.message ?: "Failed to fetch balance")
                         }
                     )
+                    // Fetch NWC node info (alias / methods) so the dashboard top
+                    // bar and Wallet Info expandable can render it. Spark exposes
+                    // its identity via getInfo() on the SDK side; no extra fetch
+                    // needed there.
+                    if (provider === nwcRepo) {
+                        launch { nwcRepo.fetchNodeInfo() }
+                    }
                 }
             }
         }
@@ -786,11 +905,19 @@ class WalletViewModel(
     }
 
     fun deleteWallet() {
-        if (_walletMode.value == WalletMode.SPARK && _deleteConfirmText.value != "DELETE") return
+        // Custom (non-default) Spark wallets are irreversible without their
+        // seed phrase, so we require the typed DELETE confirmation. Default
+        // wallets re-derive from the nsec on demand, so a tap is enough.
+        if (_walletMode.value == WalletMode.SPARK
+            && !computeIsDefaultWallet()
+            && _deleteConfirmText.value != "DELETE"
+        ) return
 
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+
+        val wasSpark = _walletMode.value == WalletMode.SPARK
 
         when (_walletMode.value) {
             WalletMode.NWC -> {
@@ -809,9 +936,25 @@ class WalletViewModel(
         _walletState.value = WalletState.NotConnected
         _connectionString.value = ""
         _statusLines.value = emptyList()
-        _lightningAddress.value = null
+        clearWalletDisplayState()
         _deleteConfirmText.value = ""
-        navigateHome()
+        _isDefaultWallet.value = false
+
+        // Suppress the auto-create on the next navigateHome — the user
+        // explicitly disconnected to choose a different wallet. They'll land
+        // on the SparkSetup screen with the three options. Persist so the
+        // choice survives app restarts.
+        skipAutoCreate = true
+        walletModeRepo.setAutoCreateSkipped(true)
+
+        pageStack.clear()
+        pageStack.add(WalletPage.Home)
+        if (wasSpark && keyRepo.hasKeypair()) {
+            pageStack.add(WalletPage.SparkSetup)
+            _currentPage.value = WalletPage.SparkSetup
+        } else {
+            _currentPage.value = WalletPage.Home
+        }
     }
 
     fun disconnectWallet() {
@@ -836,7 +979,7 @@ class WalletViewModel(
         _walletState.value = WalletState.NotConnected
         _connectionString.value = ""
         _statusLines.value = emptyList()
-        _lightningAddress.value = null
+        clearWalletDisplayState()
         navigateHome()
     }
 
@@ -860,7 +1003,7 @@ class WalletViewModel(
         _walletState.value = WalletState.NotConnected
         _connectionString.value = ""
         _statusLines.value = emptyList()
-        _lightningAddress.value = null
+        clearWalletDisplayState()
     }
 
     fun updateDeleteConfirmText(value: String) {
@@ -869,6 +1012,9 @@ class WalletViewModel(
 
     fun refreshState() {
         _walletMode.value = walletModeRepo.getMode()
+        _isDefaultWallet.value = computeIsDefaultWallet()
+        _seedBackupAcked.value = sparkRepo.isSeedBackupAcknowledged()
+        skipAutoCreate = walletModeRepo.isAutoCreateSkipped()
         val mode = _walletMode.value
         val provider = activeProvider
 
@@ -1048,6 +1194,23 @@ class WalletViewModel(
         _sendError.value = null
 
         when {
+            Noffer.isNofferString(trimmed) -> {
+                val noffer = Noffer.decodeOrNull(trimmed)
+                if (noffer == null) {
+                    _sendError.value = "Invalid CLINK offer"
+                    return
+                }
+                // Resolve the offer service's profile so the send pages and
+                // transaction history can show the payee by name.
+                eventRepo.requestProfileIfMissing(noffer.pubkey)
+                if (noffer.pricing == NofferPricing.FIXED) {
+                    // Amount is baked into the offer — go straight to the invoice.
+                    resolveNofferInvoice(noffer, null)
+                } else {
+                    _sendAmount.value = ""
+                    navigateTo(WalletPage.SendAmount(noffer.raw))
+                }
+            }
             trimmed.lowercase().startsWith("lnbc") -> {
                 val decoded = Bolt11.decode(trimmed)
                 if (decoded == null) {
@@ -1070,12 +1233,23 @@ class WalletViewModel(
                 navigateTo(WalletPage.SendAmount(trimmed))
             }
             else -> {
-                _sendError.value = "Enter a lightning address (user@domain) or BOLT11 invoice"
+                _sendError.value = "Enter a lightning address (user@domain), BOLT11 invoice, or CLINK offer"
             }
         }
     }
 
     fun resolveLightningAddress(address: String, amountSats: Long) {
+        // The SendAmount page is shared between lightning addresses and CLINK
+        // offers — route noffer-shaped input through the kind-21001 RPC.
+        if (Noffer.isNofferString(address)) {
+            val noffer = Noffer.decodeOrNull(address)
+            if (noffer == null) {
+                _sendError.value = "Invalid CLINK offer"
+                return
+            }
+            resolveNofferInvoice(noffer, amountSats)
+            return
+        }
         _isLoading.value = true
         viewModelScope.launch {
             try {
@@ -1109,6 +1283,48 @@ class WalletViewModel(
                 ))
             } catch (e: Exception) {
                 _sendError.value = e.message ?: "Failed to resolve address"
+            } finally {
+                _isLoading.value = false
+            }
+        }
+    }
+
+    /**
+     * Request a bolt11 invoice for a CLINK offer via the kind-21001 RPC and
+     * move to the confirm page. [amountSats] is null for Fixed offers (the
+     * service knows the price).
+     */
+    private fun resolveNofferInvoice(noffer: NofferData, amountSats: Long?) {
+        _isLoading.value = true
+        viewModelScope.launch {
+            try {
+                val keypair = keyRepo.getKeypair()
+                if (keypair == null) {
+                    _sendError.value = "Sign in with a key that can sign to pay an offer"
+                    return@launch
+                }
+                val invoice = NofferClient.requestInvoice(noffer, keypair, amountSats)
+                val decoded = Bolt11.decode(invoice)
+                // Map the payment hash to the offer's service pubkey so the
+                // transaction history resolves the payee's profile, same as zaps.
+                decoded?.paymentHash?.let { ZapSender.persistRecipient(it, noffer.pubkey) }
+                val payeeName = eventRepo.getProfileData(noffer.pubkey)?.displayString
+                navigateTo(WalletPage.SendConfirm(
+                    invoice = invoice,
+                    amountSats = decoded?.amountSats ?: amountSats,
+                    paymentHash = decoded?.paymentHash,
+                    description = decoded?.description?.takeIf { it.isNotBlank() }
+                        ?: payeeName?.let { "CLINK offer to $it" }
+                        ?: "CLINK offer"
+                ))
+            } catch (e: NofferException) {
+                _sendError.value = if (e.code == 5 && e.rangeMin != null && e.rangeMax != null) {
+                    "Amount out of range: ${e.rangeMin}-${e.rangeMax} sats"
+                } else {
+                    e.message ?: "Failed to resolve offer"
+                }
+            } catch (e: Exception) {
+                _sendError.value = e.message ?: "Failed to resolve offer"
             } finally {
                 _isLoading.value = false
             }
