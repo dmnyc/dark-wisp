@@ -452,7 +452,7 @@ class EventRouter(
                 // block below still restricts *marking deleted* to our own,
                 // since that path drops events outright.
                 for (id in Nip09.getDeletedEventIds(event)) {
-                    eventRepo.deletedEventsRepo?.recordSigner(id, event.pubkey)
+                    eventRepo.recordDeletionSigner(id, event.pubkey)
                 }
                 val myPubkey = getUserPubkey()
                 if (myPubkey != null && event.pubkey == myPubkey) {

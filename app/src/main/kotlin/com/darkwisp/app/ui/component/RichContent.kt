@@ -1215,6 +1215,12 @@ fun QuotedNote(
      * compare against.
      */
     authorHint: String? = null,
+    /**
+     * Whether a retracted note may have the note *it* quoted rendered beneath
+     * the stub. False on that recovered child, so a chain of retracted notes
+     * can't recurse.
+     */
+    allowsDeletedQuoteRecovery: Boolean = true,
     onNoteClick: ((String) -> Unit)? = null,
     noteActions: NoteActions? = null,
     quoteDepth: Int = 0
@@ -1237,6 +1243,17 @@ fun QuotedNote(
     // one that no relay serves is otherwise indistinguishable from one that
     // was never found, and "not found" invites a retry that can't succeed.
     var fetchFailed by remember(eventId) { mutableStateOf(false) }
+    // A retracted note whose relay still serves it arrives like any other, so
+    // the content would render as though nothing happened. Deletions already
+    // seen — from the feed's own kind-5s — are checked here against the
+    // event's real author, which is better attribution than the nevent hint.
+    // No network call: querying kind-5 for every rendered quote would be a
+    // request per card. An unfetchable note does query, below, because there
+    // the card is already showing a placeholder.
+    val deletionVersion by eventRepo.deletionVersion.collectAsState()
+    val deletedWhileServed = remember(event?.id, deletionVersion) {
+        event != null && eventRepo.isDeletedByAuthor(event.id, event.pubkey)
+    }
     var deletedByAuthor by remember(eventId) { mutableStateOf(false) }
     LaunchedEffect(eventId, authorHint) {
         if (eventRepo.getEvent(eventId) != null) return@LaunchedEffect
@@ -1274,6 +1291,37 @@ fun QuotedNote(
         if (event != null && event.kind == com.darkwisp.app.nostr.Nip69.KIND_ZAP_POLL) {
             eventRepo.requestZapPollVotes(event.id)
         }
+    }
+
+    if (deletedWhileServed) {
+        // The retracted note's own words never render. But the note it quoted
+        // belongs to someone else who retracted nothing, and the only record
+        // of that link lives inside the content being withheld — so read it
+        // back out and render it beneath the stub, rather than letting one
+        // retraction swallow everything below it.
+        val recovered = remember(event?.id, allowsDeletedQuoteRecovery) {
+            if (!allowsDeletedQuoteRecovery || event == null) null
+            else parseContent(event.content)
+                .filterIsInstance<ContentSegment.NostrNoteSegment>()
+                .firstOrNull()
+        }
+        Column {
+            DeletedQuotePlaceholder()
+            if (recovered != null) {
+                QuotedNote(
+                    eventId = recovered.eventId,
+                    eventRepo = eventRepo,
+                    relayHints = recovered.relayHints,
+                    authorHint = recovered.author,
+                    // One level only.
+                    allowsDeletedQuoteRecovery = false,
+                    onNoteClick = onNoteClick,
+                    noteActions = noteActions,
+                    quoteDepth = quoteDepth + 1
+                )
+            }
+        }
+        return
     }
 
     if (event != null && effectiveActions != null) {
@@ -1508,9 +1556,7 @@ fun QuotedNote(
                 modifier = Modifier.padding(14.dp)
             ) {
                 when {
-                    // The author retracted it. Named as its own outcome so the
-                    // reader isn't told the note is missing or that their own
-                    // filters hid it.
+                    // Terminal, rather than a spinner that never resolves.
                     deletedByAuthor -> {
                         Icon(
                             imageVector = Icons.Outlined.Delete,
@@ -1525,7 +1571,6 @@ fun QuotedNote(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    // Terminal, rather than a spinner that never resolves.
                     fetchFailed -> {
                         Icon(
                             imageVector = Icons.Outlined.HelpOutline,
@@ -1557,6 +1602,40 @@ fun QuotedNote(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * The author retracted this note. Its own outcome so the reader isn't told the
+ * note is missing, or that their own filters hid it.
+ */
+@Composable
+private fun DeletedQuotePlaceholder() {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(14.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Delete,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Note deleted by its author",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

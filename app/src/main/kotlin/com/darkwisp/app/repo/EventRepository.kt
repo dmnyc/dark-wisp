@@ -166,6 +166,12 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private val userReactions = LruCache<String, ConcurrentHashMap<String, String>>(15000)
     private val _reactionVersion = MutableStateFlow(0)
     val reactionVersion: StateFlow<Int> = _reactionVersion
+    /// Bumped when a kind-5 signer is recorded, so a quote card already on
+    /// screen re-checks. Without it a deletion arriving after the card
+    /// rendered leaves the retracted content showing until something else
+    /// recomposes.
+    private val _deletionVersion = MutableStateFlow(0)
+    val deletionVersion: StateFlow<Int> = _deletionVersion
     // Per-target-event dedup sets — evict with the same lifecycle as their count caches
     private val countedReactionIds = LruCache<String, MutableSet<String>>(15000)
     private val countedZapIds = LruCache<String, MutableSet<String>>(15000)
@@ -816,6 +822,12 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     /** Whether [author] published a kind-5 naming [eventId]. */
     fun isDeletedByAuthor(eventId: String, author: String?): Boolean =
         deletedEventsRepo?.isDeletedBy(eventId, author) == true
+
+    /** Record a kind-5 signer and wake any quote card showing that note. */
+    fun recordDeletionSigner(eventId: String, signer: String) {
+        deletedEventsRepo?.recordSigner(eventId, signer)
+        _deletionVersion.value++
+    }
 
     /** Fetch an event expected to live on our own write/read relays (e.g. our own note). */
     fun requestOwnEvent(eventId: String) {
