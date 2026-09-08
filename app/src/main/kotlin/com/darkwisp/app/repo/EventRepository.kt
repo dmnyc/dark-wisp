@@ -804,6 +804,19 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         metadataFetcher?.requestQuotedEvent(eventId, relayHints)
     }
 
+    /** True once an on-demand quote fetch has come back empty for this id. */
+    fun quoteFetchFailed(eventId: String): Boolean =
+        metadataFetcher?.quoteFetchFailed(eventId) == true
+
+    /** Ask relays whether [author] retracted [eventId]. See MetadataFetcher. */
+    fun requestDeletionFor(eventId: String, author: String, relayHints: List<String> = emptyList()) {
+        metadataFetcher?.requestDeletionFor(eventId, author, relayHints)
+    }
+
+    /** Whether [author] published a kind-5 naming [eventId]. */
+    fun isDeletedByAuthor(eventId: String, author: String?): Boolean =
+        deletedEventsRepo?.isDeletedBy(eventId, author) == true
+
     /** Fetch an event expected to live on our own write/read relays (e.g. our own note). */
     fun requestOwnEvent(eventId: String) {
         metadataFetcher?.requestOwnEvent(eventId)

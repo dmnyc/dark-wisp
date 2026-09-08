@@ -10,6 +10,19 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
 
     private var deletedIds = HashSet<String>()
     private var deletedAddresses = HashSet<String>()
+    /**
+     * target event id -> pubkeys that signed a kind-5 naming it.
+     *
+     * [isDeleted] answers "was this retracted" for the places that already
+     * filter deleted events, and it trusts whatever recorded the id. That
+     * can't tell an author retracting their own note from a stranger naming
+     * someone else's. Keeping the signer lets a caller that knows the
+     * target's author demand a match — see [isDeletedBy].
+     *
+     * Session-scoped on purpose: it exists to explain a note that failed to
+     * render, so it doesn't need to outlive the process.
+     */
+    private val requestSigners = HashMap<String, MutableSet<String>>()
 
     init {
         loadFromPrefs()
@@ -20,6 +33,24 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
     }
 
     fun isDeleted(eventId: String): Boolean = deletedIds.contains(eventId)
+
+    /** Record which pubkey signed a kind-5 naming [eventId]. */
+    fun recordSigner(eventId: String, signer: String) {
+        requestSigners.getOrPut(eventId) { HashSet() }.add(signer)
+    }
+
+    /**
+     * Whether [author] retracted [eventId] — the strict NIP-09 reading, for
+     * callers that already know the target's author.
+     *
+     * False when the author is unknown: an unattributable kind-5 proves
+     * nothing, and treating it as proof would let anyone blank out someone
+     * else's note by publishing one.
+     */
+    fun isDeletedBy(eventId: String, author: String?): Boolean {
+        if (author == null) return false
+        return requestSigners[eventId]?.contains(author) == true
+    }
 
     /** Mark an addressable event coordinate as deleted. Coord format: "kind:pubkey:dTag". */
     fun markDeletedAddress(coord: String) {
@@ -48,6 +79,7 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
     fun clear() {
         deletedIds = HashSet()
         deletedAddresses = HashSet()
+        requestSigners.clear()
         prefs.edit().clear().apply()
     }
 

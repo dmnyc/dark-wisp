@@ -47,6 +47,8 @@ class MetadataFetcher(
     // Quoted event fetching
     private val scannedQuoteEvents = mutableSetOf<String>()
     private val failedQuoteFetches = mutableMapOf<String, Long>() // eventId -> timestamp of failure
+    private val fetchedDeletionChecks = HashSet<String>()
+    private var deletionCheckCounter = 0
     private val nostrNoteUriRegex = Regex("""nostr:(note1|nevent1|naddr1)[a-z0-9]+""")
     private val validHexId = Regex("""^[0-9a-f]{64}$""")
 
@@ -102,6 +104,7 @@ class MetadataFetcher(
         exhaustedProfiles.clear()
         scannedQuoteEvents.clear()
         failedQuoteFetches.clear()
+        synchronized(fetchedDeletionChecks) { fetchedDeletionChecks.clear() }
         synchronized(fetchedPollVotes) { fetchedPollVotes.clear() }
         synchronized(fetchedZapPollVotes) { fetchedZapPollVotes.clear() }
         metaBatchCounter = 0
@@ -183,6 +186,15 @@ class MetadataFetcher(
         }
     }
 
+    /**
+     * Whether the last on-demand fetch for this quote came back empty.
+     *
+     * The fetcher has always known this; the quote card never asked, so an
+     * unfetchable note showed "Loading note..." with a spinner forever.
+     */
+    fun quoteFetchFailed(eventId: String): Boolean =
+        synchronized(pendingOnDemandQuotes) { failedQuoteFetches.containsKey(eventId) }
+
     fun requestQuotedEvent(eventId: String, relayHints: List<String> = emptyList()) {
         synchronized(pendingOnDemandQuotes) {
             if (eventRepo.getEvent(eventId) != null) return
@@ -229,6 +241,39 @@ class MetadataFetcher(
      * Fetch kind 1018 poll responses for a quoted poll event.
      * Sends a REQ to top relays so the PollSection can render results.
      */
+    /**
+     * Ask relays whether [author] retracted [eventId]. Only called where a
+     * quoted note already failed to render — this explains the hole, it never
+     * hides a note that rendered fine.
+     *
+     * Asked at most once per id per session: a negative answer is worth
+     * remembering too, or every recomposition of a missing quote re-queries.
+     */
+    fun requestDeletionFor(eventId: String, author: String, relayHints: List<String> = emptyList()) {
+        synchronized(fetchedDeletionChecks) {
+            if (!fetchedDeletionChecks.add(eventId)) return
+        }
+        val subId = "qdel-${deletionCheckCounter++}"
+        val filter = Filter(
+            kinds = listOf(5),
+            eTags = listOf(eventId),
+            authors = listOf(author),
+            limit = 8
+        )
+        val msg = ClientMessage.req(subId, filter)
+        relayPool.sendToAllRelays(msg)
+        // A deletion request travels to the relays that carried the note, so
+        // the quote's own hints are worth asking directly.
+        val sentUrls = relayPool.getReadRelayUrls().toSet() + relayPool.getWriteRelayUrls().toSet()
+        for (url in relayHints) {
+            if (url !in sentUrls) relayPool.sendToRelayOrEphemeral(url, msg)
+        }
+        scope.launch {
+            subManager.awaitEoseWithTimeout(subId, timeoutMs = 5_000)
+            subManager.closeSubscription(subId)
+        }
+    }
+
     fun requestPollVotes(pollEventId: String) {
         synchronized(fetchedPollVotes) {
             if (!fetchedPollVotes.add(pollEventId)) return

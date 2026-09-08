@@ -31,6 +31,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -202,7 +204,17 @@ internal sealed interface ContentSegment {
     data class UnknownMediaSegment(val meta: MediaMeta) : ContentSegment
     data class LinkSegment(val url: String) : ContentSegment
     data class InlineLinkSegment(val url: String) : ContentSegment
-    data class NostrNoteSegment(val eventId: String, val relayHints: List<String> = emptyList()) : ContentSegment
+    data class NostrNoteSegment(
+        val eventId: String,
+        val relayHints: List<String> = emptyList(),
+        /**
+         * The `nevent`'s author hint. `Nip19` already decodes it and this
+         * dropped it — it's the only attribution available when the note
+         * itself can't be fetched, and what a NIP-09 signer check compares
+         * against.
+         */
+        val author: String? = null
+    ) : ContentSegment
     data class NostrProfileSegment(val pubkey: String, val relayHints: List<String> = emptyList()) : ContentSegment
     data class NostrAddressableSegment(val dTag: String, val relays: List<String>, val author: String?, val kind: Int?) : ContentSegment
     data class CustomEmojiSegment(val shortcode: String, val url: String) : ContentSegment
@@ -364,7 +376,7 @@ internal fun parseContent(content: String, emojiMap: Map<String, String> = empty
             }
         } else if (token.startsWith("nostr:")) {
             when (val decoded = Nip19.decodeNostrUri(token)) {
-                is NostrUriData.NoteRef -> segments.add(ContentSegment.NostrNoteSegment(decoded.eventId, decoded.relays))
+                is NostrUriData.NoteRef -> segments.add(ContentSegment.NostrNoteSegment(decoded.eventId, decoded.relays, decoded.author))
                 is NostrUriData.ProfileRef -> segments.add(ContentSegment.NostrProfileSegment(decoded.pubkey, decoded.relays))
                 is NostrUriData.AddressRef -> segments.add(ContentSegment.NostrAddressableSegment(decoded.dTag, decoded.relays, decoded.author, decoded.kind))
                 null -> segments.add(ContentSegment.TextSegment(token))
@@ -375,7 +387,7 @@ internal fun parseContent(content: String, emojiMap: Map<String, String> = empty
                    token.startsWith("nprofile1", ignoreCase = true) ||
                    token.startsWith("naddr1", ignoreCase = true)) {
             when (val decoded = Nip19.decodeNostrUri("nostr:$token")) {
-                is NostrUriData.NoteRef -> segments.add(ContentSegment.NostrNoteSegment(decoded.eventId, decoded.relays))
+                is NostrUriData.NoteRef -> segments.add(ContentSegment.NostrNoteSegment(decoded.eventId, decoded.relays, decoded.author))
                 is NostrUriData.ProfileRef -> segments.add(ContentSegment.NostrProfileSegment(decoded.pubkey, decoded.relays))
                 is NostrUriData.AddressRef -> segments.add(ContentSegment.NostrAddressableSegment(decoded.dTag, decoded.relays, decoded.author, decoded.kind))
                 null -> segments.add(ContentSegment.TextSegment(token))
@@ -1064,6 +1076,7 @@ fun RichContent(
                                 eventId = segment.eventId,
                                 eventRepo = eventRepo,
                                 relayHints = segment.relayHints,
+                                authorHint = segment.author,
                                 onNoteClick = onNoteClick,
                                 noteActions = noteActions,
                                 quoteDepth = quoteDepth
@@ -1196,6 +1209,12 @@ fun QuotedNote(
     eventId: String,
     eventRepo: EventRepository,
     relayHints: List<String> = emptyList(),
+    /**
+     * The `nevent`'s author hint. The only attribution available when the
+     * note itself can't be fetched, and what a NIP-09 signer check needs to
+     * compare against.
+     */
+    authorHint: String? = null,
     onNoteClick: ((String) -> Unit)? = null,
     noteActions: NoteActions? = null,
     quoteDepth: Int = 0
@@ -1210,6 +1229,36 @@ fun QuotedNote(
         if (eventRepo.getEvent(eventId) == null) {
             eventRepo.requestQuotedEvent(eventId, relayHints)
         }
+    }
+
+    // An unfetchable quote used to spin on "Loading note..." forever: the
+    // fetcher recorded the failure and nothing read it. Poll for a terminal
+    // outcome, then ask whether the author retracted the note — a retracted
+    // one that no relay serves is otherwise indistinguishable from one that
+    // was never found, and "not found" invites a retry that can't succeed.
+    var fetchFailed by remember(eventId) { mutableStateOf(false) }
+    var deletedByAuthor by remember(eventId) { mutableStateOf(false) }
+    LaunchedEffect(eventId, authorHint) {
+        if (eventRepo.getEvent(eventId) != null) return@LaunchedEffect
+        repeat(20) {
+            delay(500)
+            if (eventRepo.getEvent(eventId) != null) return@LaunchedEffect
+            if (eventRepo.quoteFetchFailed(eventId)) {
+                fetchFailed = true
+                val author = authorHint ?: return@LaunchedEffect
+                if (eventRepo.isDeletedByAuthor(eventId, author)) {
+                    deletedByAuthor = true
+                    return@LaunchedEffect
+                }
+                eventRepo.requestDeletionFor(eventId, author, relayHints)
+                delay(2_000)
+                deletedByAuthor = eventRepo.isDeletedByAuthor(eventId, author)
+                return@LaunchedEffect
+            }
+        }
+        // Nothing came back and no failure was recorded either — stop
+        // implying the note is still on its way.
+        if (eventRepo.getEvent(eventId) == null) fetchFailed = true
     }
 
     // Cap nesting: depth >= 1 means we're already inside a quoted note,
@@ -1446,7 +1495,6 @@ fun QuotedNote(
             }
         }
     } else {
-        // Loading state
         Surface(
             shape = RoundedCornerShape(12.dp),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -1459,19 +1507,55 @@ fun QuotedNote(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(14.dp)
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier
-                        .width(14.dp)
-                        .height(14.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Loading note...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                when {
+                    // The author retracted it. Named as its own outcome so the
+                    // reader isn't told the note is missing or that their own
+                    // filters hid it.
+                    deletedByAuthor -> {
+                        Icon(
+                            imageVector = Icons.Outlined.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Note deleted by its author",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    // Terminal, rather than a spinner that never resolves.
+                    fetchFailed -> {
+                        Icon(
+                            imageVector = Icons.Outlined.HelpOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Quoted note not found",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    else -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier
+                                .width(14.dp)
+                                .height(14.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Loading note...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
         }
     }

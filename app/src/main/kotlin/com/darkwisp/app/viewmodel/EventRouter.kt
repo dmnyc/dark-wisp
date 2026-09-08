@@ -446,6 +446,14 @@ class EventRouter(
                 }
             }
             if (event.kind == 5) {
+                // Record who signed it, for anyone's request — the signer map
+                // is only ever consulted with an author to match against, so
+                // holding a stranger's request can't hide anyone's note. The
+                // block below still restricts *marking deleted* to our own,
+                // since that path drops events outright.
+                for (id in Nip09.getDeletedEventIds(event)) {
+                    eventRepo.deletedEventsRepo?.recordSigner(id, event.pubkey)
+                }
                 val myPubkey = getUserPubkey()
                 if (myPubkey != null && event.pubkey == myPubkey) {
                     // Run through EventRepository so deletion coords/ids are persisted
