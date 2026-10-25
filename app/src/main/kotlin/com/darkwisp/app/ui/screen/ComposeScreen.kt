@@ -818,8 +818,8 @@ fun ComposeScreen(
                             Icon(Icons.Outlined.Image, contentDescription = "Attach media")
                         }
 
-                        // GIF picker (Giphy-backed, mirroring iOS) — hidden while
-                        // a poll is armed; polls don't carry media payloads.
+                        // GIF picker (gifs.nostr.build) — hidden while a poll
+                        // is armed; polls don't carry media payloads.
                         if (!pollEnabled) {
                             Surface(
                                 onClick = { showGifPicker = true },
@@ -1500,9 +1500,9 @@ fun ComposeScreen(
 
         if (showGifPicker) {
             GifPickerSheet(
-                onPick = { url ->
+                onSelect = { gif ->
                     showGifPicker = false
-                    viewModel.uploadGifFromUrl(url, signer)
+                    viewModel.attachGif(gif.url, gif.width, gif.height, gif.title)
                 },
                 onDismiss = { showGifPicker = false }
             )

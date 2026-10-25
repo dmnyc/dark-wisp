@@ -37,7 +37,6 @@ import com.darkwisp.app.repo.PrivateReplyPublisher
 import com.darkwisp.app.repo.MentionCandidate
 import com.darkwisp.app.repo.MentionSearchRepository
 import com.darkwisp.app.repo.EventRepository
-import com.darkwisp.app.repo.GiphyRepository
 import com.darkwisp.app.repo.InterfacePreferences
 import com.darkwisp.app.repo.ProfileRepository
 import com.darkwisp.app.repo.RelayListRepository
@@ -76,7 +75,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private val keyRepo = KeyRepository(app)
     private val interfacePrefs = InterfacePreferences(app)
     val blossomRepo = BlossomRepository(app, keyRepo.getPubkeyHex())
-    private val giphyRepo by lazy { GiphyRepository(app) }
 
     fun reloadBlossomRepo() {
         blossomRepo.reload(keyRepo.getPubkeyHex())
@@ -357,20 +355,36 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
     }
 
-    /** Picks a GIF or sticker from the Giphy picker: download the bytes from
-     *  Giphy's CDN and run the standard attachment pipeline, so a picked GIF
-     *  transcodes to MP4 exactly like a GIF chosen from the system picker. */
-    fun uploadGifFromUrl(url: String, signer: NostrSigner? = null) {
-        viewModelScope.launch {
-            _uploadProgress.value = "Uploading..."
-            try {
-                val (bytes, mime) = giphyRepo.download(url)
-                processUpload(bytes, mime, "gif", signer)
-            } catch (e: Exception) {
-                _error.value = "GIF download failed: ${e.message}"
-            } finally {
-                _uploadProgress.value = null
-            }
+    /** Attach a picked GIF (a gifs.nostr.build result) by URL — its media
+     *  host is the publisher, so nothing is downloaded, transcoded, or
+     *  re-uploaded. The GIF's own title seeds the attachment's alt text and
+     *  its API-reported dimensions seed the imeta `dim`; both flow into the
+     *  NIP-92 imeta at publish. The URL joins the body like any other
+     *  note-mode attachment. */
+    fun attachGif(url: String, width: Double, height: Double, title: String) {
+        val sanitized = com.darkwisp.app.ui.component.sanitizeAltText(title)
+        if (sanitized != null) {
+            _altTexts.value = _altTexts.value + (url to sanitized)
+        }
+        _uploadedMediaMeta[url] = UploadedMediaMeta(
+            mimeType = mimeFromMediaUrl(url),
+            dimensions = if (width > 0 && height > 0) width.toInt() to height.toInt() else null
+        )
+        _uploadedUrls.value = _uploadedUrls.value + url
+        val current = _content.value.text
+        val newText = if (current.isBlank()) url else "$current\n$url"
+        _content.value = TextFieldValue(newText, TextRange(newText.length))
+        savedStateHandle["draft_content"] = newText
+    }
+
+    private fun mimeFromMediaUrl(url: String): String {
+        val path = url.substringBefore('?').substringBefore('#')
+        return when (path.substringAfterLast('.', "").lowercase()) {
+            "webp" -> "image/webp"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "mp4" -> "video/mp4"
+            else -> "image/gif"
         }
     }
 
