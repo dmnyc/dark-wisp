@@ -7,6 +7,8 @@ import com.darkwisp.app.nostr.Filter
 import com.darkwisp.app.nostr.Nip09
 import com.darkwisp.app.nostr.Nip10
 import com.darkwisp.app.nostr.Nip22
+import com.darkwisp.app.nostr.Nip69
+import com.darkwisp.app.nostr.Nip88
 import com.darkwisp.app.nostr.NostrEvent
 import com.darkwisp.app.relay.OutboxRouter
 import com.darkwisp.app.relay.RelayPool
@@ -65,6 +67,8 @@ class ThreadViewModel : ViewModel() {
     private val activeMetadataSubs = mutableListOf<String>()
     private var relayPoolRef: RelayPool? = null
     private var topRelayUrls: List<String> = emptyList()
+    /** Relay tags advertised by polls in this thread — extra vote-fetch targets. */
+    private var pollRelayHints: List<String> = emptyList()
     private var relayListRepoRef: RelayListRepository? = null
     private var relayHintStoreRef: RelayHintStore? = null
     private var currentUserPubkey: String? = null
@@ -344,10 +348,13 @@ class ThreadViewModel : ViewModel() {
     }
 
     /**
-     * Send a subscription to author relays + top scored relays.
+     * Send a subscription to author relays + top scored relays. `extraRelays`
+     * (a poll's advertised relay tags) are sent to on top: NIP-88 voters
+     * publish to their own write relays, which can be anywhere.
      */
     private fun sendToEngagementRelays(
-        relayPool: RelayPool, subId: String, filter: Filter, authorPubkey: String?
+        relayPool: RelayPool, subId: String, filter: Filter, authorPubkey: String?,
+        extraRelays: List<String> = emptyList()
     ) {
         val msg = ClientMessage.req(subId, filter)
         val sent = mutableSetOf<String>()
@@ -356,8 +363,8 @@ class ThreadViewModel : ViewModel() {
                 if (relayPool.sendToRelayOrEphemeral(url, msg)) sent.add(url)
             }
         }
-        for (url in topRelayUrls) {
-            if (url !in sent) relayPool.sendToRelayOrEphemeral(url, msg)
+        for (url in topRelayUrls + extraRelays) {
+            if (url !in sent && relayPool.sendToRelayOrEphemeral(url, msg)) sent.add(url)
         }
     }
 
@@ -383,12 +390,23 @@ class ThreadViewModel : ViewModel() {
 
         val rootAuthorPubkey = _rootEvent.value?.pubkey
 
+        // NIP-88 voters publish votes to their own write relays, which the
+        // poll's relay tags advertise. The author's NIP-65 relays plus top
+        // scored relays miss most of them, so the post view tallies 0 votes.
+        pollRelayHints = threadEvents.values.flatMap { pollEvent ->
+            when (pollEvent.kind) {
+                Nip88.KIND_POLL -> Nip88.parsePollRelays(pollEvent).take(MAX_POLL_RELAY_HINTS)
+                Nip69.KIND_ZAP_POLL -> Nip69.parseZapPollRelays(pollEvent).take(MAX_POLL_RELAY_HINTS)
+                else -> emptyList()
+            }
+        }.distinct()
+
         // Phase 1: Root note engagement (high priority) — await EOSE for reliable counts
         val rootSubId = "thread-reactions"
         activeMetadataSubs.add(rootSubId)
         // Include kind 5 so reply deletions (which reference the reply id, not the root) also arrive here.
         val rootFilter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = listOf(rootId))
-        sendToEngagementRelays(relayPool, rootSubId, rootFilter, rootAuthorPubkey)
+        sendToEngagementRelays(relayPool, rootSubId, rootFilter, rootAuthorPubkey, pollRelayHints)
         subManager.awaitEoseWithTimeout(rootSubId, 3_500)
 
         // Phase 2: Reply engagement (lower priority) — fire-and-forget
@@ -398,7 +416,7 @@ class ThreadViewModel : ViewModel() {
                 val subId = "thread-reactions-${index + 1}"
                 activeMetadataSubs.add(subId)
                 val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = batch)
-                sendToEngagementRelays(relayPool, subId, filter, rootAuthorPubkey)
+                sendToEngagementRelays(relayPool, subId, filter, rootAuthorPubkey, pollRelayHints)
             }
         }
     }
@@ -424,7 +442,7 @@ class ThreadViewModel : ViewModel() {
                 val subId = "thread-reactions-b$metadataBatchIndex"
                 activeMetadataSubs.add(subId)
                 val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = batch)
-                sendToEngagementRelays(relayPool, subId, filter, _rootEvent.value?.pubkey)
+                sendToEngagementRelays(relayPool, subId, filter, _rootEvent.value?.pubkey, pollRelayHints)
             }
         }
     }
@@ -530,5 +548,10 @@ class ThreadViewModel : ViewModel() {
                 _scrollToIndex.value = index
             }
         }
+    }
+
+    private companion object {
+        /** Cap per-poll relay-tag fan-out, matching FeedSubscriptionManager. */
+        const val MAX_POLL_RELAY_HINTS = 3
     }
 }

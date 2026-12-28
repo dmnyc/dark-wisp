@@ -727,10 +727,12 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             return
         }
 
-        // Check if poll has ended
-        val pollEvent = eventCache[pollId]
-        if (pollEvent != null && Nip88.isPollEnded(pollEvent)) {
-            Log.d("POLL", "[addPollVote] SKIP: poll ended for ${pollId.take(12)}")
+        // Honor the deadline per vote: a vote cast before endsAt still counts
+        // once the poll closes, so skipping every response after the deadline
+        // zeroes the tally. Only discard votes stamped after endsAt.
+        val endsAt = eventCache[pollId]?.let { Nip88.parseEndsAt(it) }
+        if (endsAt != null && event.created_at > endsAt) {
+            Log.d("POLL", "[addPollVote] SKIP: vote after endsAt for ${pollId.take(12)}")
             return
         }
 
